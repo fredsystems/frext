@@ -4,10 +4,6 @@
   inputs = {
     precommit.url = "github:FredSystems/pre-commit-checks";
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
   };
 
   outputs =
@@ -15,12 +11,21 @@
       self,
       precommit,
       nixpkgs,
-      rust-overlay,
       ...
     }:
     let
       inherit (nixpkgs) lib;
       systems = precommit.lib.supportedSystems;
+
+      pkgsFor =
+        system:
+        import nixpkgs {
+          inherit system;
+          overlays = [ precommit.overlays.rust ];
+        };
+
+      # The one Rust toolchain: package build, dev shell and lint hooks.
+      rustToolchainFor = system: (pkgsFor system).rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
     in
     {
       ##########################################################################
@@ -36,12 +41,9 @@
       packages = lib.genAttrs systems (
         system:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          };
+          pkgs = pkgsFor system;
 
-          rustToolchain = pkgs.rust-bin.stable.latest.default;
+          rustToolchain = rustToolchainFor system;
 
           rustPlatform = pkgs.makeRustPlatform {
             cargo = rustToolchain;
@@ -127,70 +129,30 @@
       ## CHECKS — unified base+rust via mkCheck
       ##########################################################################
       checks = builtins.listToAttrs (
-        map (
-          system:
-          let
-            pkgs = import nixpkgs { inherit system; };
-
-            gitHooks = precommit.inputs.git-hooks;
-
-            extraExcludes = [
-              "Cargo.lock"
-              # Bundled font binaries: the whitespace / line-ending fixer hooks
-              # would corrupt these (they edit them as if they were text).
-              "\\.ttf$"
-              # Vendored Catppuccin file-type icon assets, the Rust lookup
-              # tables generated from them, and the Nerd Font table generated
-              # alongside them: third-party / machine-generated, so they are
-              # not ours to lint (codespell trips on icon names like the `ags`
-              # and `tese` file extensions).
-              "^assets/file-icons/"
-              "^frext-core/src/file_icon_table\\.rs$"
-              "^frext-core/src/file_icon_bytes\\.rs$"
-              "^frext-term/src/icons/nerd_table\\.rs$"
-            ];
-
-            baseModule = precommit.lib.mkBaseCheck { inherit system extraExcludes; };
-            rustModule = precommit.lib.mkRustCheck {
-              inherit system extraExcludes;
-              enableXtask = false;
-            };
-
-            tombiHook = {
-              tombi = {
-                enable = true;
-                name = "tombi (TOML lint)";
-                description = "Lint TOML files with tombi, failing on warnings.";
-                entry = "${pkgs.tombi}/bin/tombi lint --error-on-warnings";
-                files = "\\.toml$";
-                language = "system";
-                pass_filenames = true;
-              };
-            };
-
-            mergedHooks = baseModule.hooks // rustModule.hooks // tombiHook;
-            mergedExcludes = (baseModule.excludes or [ ]) ++ (rustModule.excludes or [ ]) ++ extraExcludes;
-
-            run = gitHooks.lib.${system}.run {
+        map (system: {
+          name = system;
+          value = {
+            pre-commit-check = precommit.lib.mkCheck {
+              inherit system;
               src = ./.;
-              hooks = mergedHooks;
-              excludes = mergedExcludes;
+              check_rust = true;
+              rustToolchain = rustToolchainFor system;
+              enableXtask = false;
+              extraExcludes = [
+                "Cargo.lock"
+                # Vendored Catppuccin file-type icon assets, the Rust lookup
+                # tables generated from them, and the Nerd Font table generated
+                # alongside them: third-party / machine-generated, so they are
+                # not ours to lint (codespell trips on icon names like the `ags`
+                # and `tese` file extensions).
+                "^assets/file-icons/"
+                "^frext-core/src/file_icon_table\\.rs$"
+                "^frext-core/src/file_icon_bytes\\.rs$"
+                "^frext-term/src/icons/nerd_table\\.rs$"
+              ];
             };
-          in
-          {
-            name = system;
-            value = {
-              pre-commit-check = run // {
-                passthru = {
-                  devPackages = (baseModule.passthru.devPackages or [ ]) ++ (rustModule.passthru.devPackages or [ ]);
-                  libPath = (baseModule.passthru.libPath or [ ]) ++ (rustModule.passthru.libPath or [ ]);
-                };
-                shellHook = run.shellHook or "";
-                enabledPackages = run.enabledPackages or [ ];
-              };
-            };
-          }
-        ) systems
+          };
+        }) systems
       );
 
       ##########################################################################
@@ -202,9 +164,14 @@
 
           value =
             let
-              pkgs = import nixpkgs { inherit system; };
+              pkgs = pkgsFor system;
 
               chk = self.checks.${system}."pre-commit-check";
+
+              # The same toolchain the package builds with and the hooks lint
+              # with, so cargo and rustc cannot drift (E0514, "compiled by an
+              # incompatible version of rustc").
+              rustToolchain = rustToolchainFor system;
 
               corePkgs = chk.enabledPackages or [ ];
 
@@ -222,8 +189,6 @@
                 (pkgs.cargo-llvm-cov.overrideAttrs { doCheck = false; })
               ];
 
-              extraDev = chk.passthru.devPackages or [ ];
-
               # Runtime tools the editor shells out to. `rfd` uses zenity as
               # its file-dialog fallback when no XDG desktop portal FileChooser
               # backend is available on the session.
@@ -231,21 +196,23 @@
                 pkgs.zenity
               ];
 
-              libPkgs =
-                (chk.passthru.libPath or [ ])
-                ++ [
-                  pkgs.libGL
-                  pkgs.libxkbcommon
-                ]
-                ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
-                  pkgs.dbus.lib
-                  pkgs.wayland
-                ];
+              libPkgs = [
+                pkgs.libGL
+                pkgs.libxkbcommon
+              ]
+              ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.dbus.lib
+                pkgs.wayland
+              ];
 
               mkFrextShell =
                 extraTools:
                 pkgs.mkShell {
-                  buildInputs = extraDev ++ corePkgs ++ ciRustTools ++ runtimeTools ++ extraTools;
+                  # rustToolchain must come first: corePkgs (the pre-commit
+                  # module's enabledPackages) carries nixpkgs' own cargo /
+                  # clippy / rustfmt for the hooks, and PATH order decides
+                  # which cargo runs.
+                  buildInputs = [ rustToolchain ] ++ corePkgs ++ ciRustTools ++ runtimeTools ++ extraTools;
 
                   nativeBuildInputs = [ pkgs.pkg-config ];
 
